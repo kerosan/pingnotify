@@ -15,6 +15,13 @@ The board connects to Wi-Fi (2.4 GHz), periodically checks the router gateway an
   - ignores brief Wi-Fi outages shorter than `WIFI_NOTIFY_MIN_OUTAGE_MS = 30000`.
 - **Thermal & stability tuning**: CPU `80 MHz`, `WIFI_PS_MIN_MODEM` (`sleep=MIN`), `WIFI_POWER_8_5dBm`.
 - **Telegram telemetry**: internal chip temperature, chip model/revision, Flash size, Heap (free/min/max block), `RSSI (min/max)`, Wi-Fi channel, `TX dBm`, sleep mode, AP `BSSID`, gateway RTT & skipped cycles, Wi-Fi disconnect count & last reason code, Telegram send error count, reset reason, and uptime.
+- **Built-in Web UI (`http://<ESP32_IP>/`)**: lightweight local dashboard (auto-refresh every 3 s, no external assets) showing live phase status, chip & Wi-Fi telemetry, recent events log, and **Test Telegram** / **Reboot** buttons.
+
+## Web UI Endpoints
+- `GET /` — live dashboard
+- `GET /api/status` — JSON snapshot (phases, gateway, Wi-Fi, chip, Telegram, config, recent events)
+- `POST /api/test-telegram` — send a test message to Telegram (rate-limited to once per 10 s)
+- `POST /api/reboot` — restart the ESP32-C3
 
 ## Configuration
 1. Copy the secrets template:
