@@ -877,6 +877,7 @@ void startWebServer() {
   if (gWebStarted) {
     return;
   }
+  gWebServer.on("/favicon.ico", HTTP_GET, []() { gWebServer.send(204); });
   gWebServer.on("/", HTTP_GET, handleWebRoot);
   gWebServer.on("/api/status", HTTP_GET, handleWebStatus);
   gWebServer.on("/api/test-telegram", HTTP_POST, handleWebTestTelegram);
