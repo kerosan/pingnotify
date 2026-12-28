@@ -58,9 +58,9 @@ struct Phase {
 };
 
 Phase gPhases[] = {
-    {"Фаза 1", "192.168.0.181"},
-    {"Фаза 2", "192.168.0.182"},
-    {"Фаза 3", "192.168.0.183"},
+    {"Phase 1", "192.168.0.181"},
+    {"Phase 2", "192.168.0.182"},
+    {"Phase 3", "192.168.0.183"},
 };
 
 int gIcmpSock = -1;
@@ -198,7 +198,7 @@ void buildChipTelemetryShort(char* buf, size_t bufSize) {
     snprintf(discBuf, sizeof(discBuf), "disc:0");
   }
   snprintf(buf, bufSize,
-           "\n[%.1f °C | %d dBm (min %d/max %d) | AP %s | gw %lu мс | skip %lu | %s | Heap %lu КБ | up %s]",
+           "\n[%.1f °C | %d dBm (min %d/max %d) | AP %s | gw %lu ms | skip %lu | %s | Heap %lu KB | up %s]",
            static_cast<double>(temperatureRead()),
            WiFi.RSSI(),
            static_cast<int>(gRssiMin),
@@ -217,7 +217,7 @@ void buildChipTelemetryFull(char* buf, size_t bufSize) {
   formatDuration(millis(), up, sizeof(up));
   char discBuf[64];
   if (gHasRecordedDisconnect) {
-    snprintf(discBuf, sizeof(discBuf), "%lu (посл. %u %s)",
+    snprintf(discBuf, sizeof(discBuf), "%lu (last %u %s)",
              static_cast<unsigned long>(gWifiDisconnectCount),
              static_cast<unsigned>(gRecordedDisconnectReason),
              wifiReasonToString(gRecordedDisconnectReason));
@@ -225,15 +225,15 @@ void buildChipTelemetryFull(char* buf, size_t bufSize) {
     snprintf(discBuf, sizeof(discBuf), "0");
   }
   snprintf(buf, bufSize,
-           "\n📊 Чип и сеть:\n"
-           "• Температура: %.1f °C\n"
-           "• Модель: %s rev%d (%lu МГц)\n"
-           "• Flash: %lu МБ | Heap: %lu КБ (min %lu, max блок %lu)\n"
+           "\n📊 Chip & Network:\n"
+           "• Temp: %.1f °C\n"
+           "• Model: %s rev%d (%lu MHz)\n"
+           "• Flash: %lu MB | Heap: %lu KB (min %lu, max blk %lu)\n"
            "• Wi-Fi: %d dBm (min %d / max %d), ch %d, TX %.1f dBm, sleep=%s\n"
-           "• Точка (BSSID): %s\n"
-           "• Шлюз: %s (%lu мс, пропусков %lu)\n"
-           "• Обрывы Wi-Fi: %s | TG ошибок: %lu\n"
-           "• Сброс: %s | Аптайм: %s",
+           "• AP (BSSID): %s\n"
+           "• Gateway: %s (%lu ms, skipped %lu)\n"
+           "• Wi-Fi disconnects: %s | TG errors: %lu\n"
+           "• Reset: %s | Uptime: %s",
            static_cast<double>(temperatureRead()),
            ESP.getChipModel(),
            static_cast<int>(ESP.getChipRevision()),
@@ -434,7 +434,7 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     gLastDisconnectReason = info.wifi_sta_disconnected.reason;
     gHasDisconnectReason = true;
-    gDisconnectEventCounter++;
+    gDisconnectEventCounter = gDisconnectEventCounter + 1;
   }
 }
 
@@ -547,7 +547,7 @@ void runStartupReport() {
   pingIp(WiFi.gatewayIP(), GATEWAY_TIMEOUT_MS, gwRtt);
   gLastGwRttMs = gwRtt;
   int pos = snprintf(msg, sizeof(msg),
-                     "🟢 PingNotify запущен\nIP ESP32: %s\n",
+                     "🟢 PingNotify started\nESP32 IP: %s\n",
                      WiFi.localIP().toString().c_str());
 
   for (auto& phase : gPhases) {
@@ -577,7 +577,7 @@ void runStartupReport() {
       phase.okCount = 0;
       phase.downSinceMs = millis();
       pos += snprintf(msg + pos, sizeof(msg) - pos,
-                      "%s (%s): ❌ НЕТ ОТВЕТА\n",
+                      "%s (%s): ❌ NO RESPONSE\n",
                       phase.name, phase.ip);
       Serial.printf("[CHECK] %s (%s): FAIL\n", phase.name, phase.ip);
     }
@@ -643,12 +643,12 @@ void runPingCycle() {
         buildChipTelemetryShort(tel, sizeof(tel));
         if (phase.notifyPending && phase.pendingIsAlert) {
           snprintf(msg, sizeof(msg),
-                   "⚠️→✅ %s (%s) кратковременно пропадала и восстановлена (%s)%s",
+                   "⚠️→✅ %s (%s) briefly dropped and recovered (%s)%s",
                    phase.name, phase.ip, dur, tel);
           queueNotification(phase, msg, false);
         } else if (phase.reportedDown) {
           snprintf(msg, sizeof(msg),
-                   "✅ %s (%s) восстановлена (не было %s)%s",
+                   "✅ %s (%s) recovered (down for %s)%s",
                    phase.name, phase.ip, dur, tel);
           queueNotification(phase, msg, false);
         } else if (phase.alertSuppressed) {
@@ -676,7 +676,7 @@ void runPingCycle() {
         } else {
           buildChipTelemetryShort(tel, sizeof(tel));
           snprintf(msg, sizeof(msg),
-                   "⚠️ %s (%s) НЕ ОТВЕЧАЕТ!%s",
+                   "⚠️ %s (%s) NOT RESPONDING!%s",
                    phase.name, phase.ip, tel);
           queueNotification(phase, msg, true);
         }
@@ -685,7 +685,7 @@ void runPingCycle() {
         formatDuration(now - phase.downSinceMs, dur, sizeof(dur));
         buildChipTelemetryShort(tel, sizeof(tel));
         snprintf(msg, sizeof(msg),
-                 "⚠️ %s (%s) НЕ ОТВЕЧАЕТ (уже %s, повторное падение)!%s",
+                 "⚠️ %s (%s) NOT RESPONDING (down for %s, repeated drop)!%s",
                  phase.name, phase.ip, dur, tel);
         queueNotification(phase, msg, true);
       }
@@ -785,7 +785,7 @@ void loop() {
       char tel[220];
       char msg[340];
       buildChipTelemetryShort(tel, sizeof(tel));
-      snprintf(msg, sizeof(msg), "ℹ️ Wi-Fi восстановлен (не было %s)%s", dur, tel);
+      snprintf(msg, sizeof(msg), "ℹ️ Wi-Fi restored (down for %s)%s", dur, tel);
       sendTelegramMessage(msg);
     }
     gLastCycleMs = millis();
