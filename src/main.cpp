@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <WebServer.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <lwip/icmp.h>
@@ -10,6 +11,7 @@
 #include <lwip/sockets.h>
 #include <errno.h>
 #include "secrets.h"
+#include "web_ui.h"
 
 namespace {
 
@@ -32,9 +34,19 @@ constexpr uint32_t ALERT_COOLDOWN_MS = 60000;          // Min delay between repe
 constexpr uint32_t TG_RETRY_INTERVAL_MS = 10000;       // Min delay between Telegram retries
 constexpr uint32_t WIFI_NOTIFY_MIN_OUTAGE_MS = 30000;  // Ignore brief Wi-Fi drops (<30 s)
 
+// Web UI settings
+constexpr uint16_t WEB_SERVER_PORT = 80;
+constexpr uint32_t TG_TEST_COOLDOWN_MS = 10000;
+constexpr size_t EVENT_LOG_SIZE = 15;
+
 // Fixed ICMP echo settings
 constexpr uint16_t ICMP_ECHO_ID = 0x504E;  // "PN"
 constexpr size_t ICMP_DATA_LEN = 32;
+
+struct EventEntry {
+  uint32_t uptimeMs = 0;
+  char msg[96] = {};
+};
 
 struct Phase {
   const char* name;
@@ -73,16 +85,29 @@ uint32_t gLastCycleMs = 0;
 uint32_t gLastWifiRetryMs = 0;
 bool gLedState = false;
 
-// Diagnostic counters for Telegram telemetry & Serial logs
+// Diagnostic counters for Telegram telemetry, Serial logs, and Web UI
 uint32_t gWifiDisconnectCount = 0;
 uint32_t gGwSkipCount = 0;
 uint32_t gTgFailCount = 0;
+uint32_t gLastTgOkMs = 0;
+bool gHasTgOk = false;
+uint32_t gLastTgTestMs = 0;
+bool gHasTgTest = false;
 uint32_t gLastGwRttMs = 0;
 int8_t gRssiMin = 0;
 int8_t gRssiMax = -127;
 bool gHasRssiSample = false;
 uint8_t gRecordedDisconnectReason = 0;
 bool gHasRecordedDisconnect = false;
+
+EventEntry gEvents[EVENT_LOG_SIZE];
+size_t gEventHead = 0;
+size_t gEventCount = 0;
+
+WebServer gWebServer(WEB_SERVER_PORT);
+bool gWebStarted = false;
+bool gRebootRequested = false;
+uint32_t gRebootAtMs = 0;
 
 volatile bool gHasDisconnectReason = false;
 volatile uint8_t gLastDisconnectReason = 0;
@@ -96,6 +121,19 @@ void setLed(bool on) {
 
 bool isConfigured(const char* value, const char* placeholder) {
   return value != nullptr && value[0] != '\0' && strcmp(value, placeholder) != 0;
+}
+
+void logEvent(const char* fmt, ...) {
+  EventEntry& e = gEvents[gEventHead];
+  e.uptimeMs = millis();
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(e.msg, sizeof(e.msg), fmt, args);
+  va_end(args);
+  gEventHead = (gEventHead + 1) % EVENT_LOG_SIZE;
+  if (gEventCount < EVENT_LOG_SIZE) {
+    gEventCount++;
+  }
 }
 
 void formatDuration(uint32_t ms, char* buf, size_t bufSize) {
@@ -308,9 +346,12 @@ bool sendTelegramMessage(const char* text) {
   int code = http.POST(payload);
   bool ok = (code == HTTP_CODE_OK);
   if (ok) {
+    gHasTgOk = true;
+    gLastTgOkMs = millis();
     Serial.println("[TG] Sent OK");
   } else {
     gTgFailCount++;
+    logEvent("Telegram send failed (HTTP %d)", code);
     Serial.printf("[TG] Send failed, HTTP %d\n", code);
   }
 
@@ -451,6 +492,10 @@ void printWifiDisconnectIfAny() {
                 static_cast<unsigned long>(gWifiDisconnectCount),
                 static_cast<unsigned>(reason),
                 wifiReasonToString(reason));
+  logEvent("Wi-Fi disconnected #%lu (%u %s)",
+           static_cast<unsigned long>(gWifiDisconnectCount),
+           static_cast<unsigned>(reason),
+           wifiReasonToString(reason));
 }
 
 void configureAndStartWifi() {
@@ -488,11 +533,13 @@ bool connectWifiBlocking() {
 
   if (WiFi.status() == WL_CONNECTED) {
     setLed(false);
+    sampleRssi();
     Serial.printf("[WIFI] Connected, IP: %s, GW: %s, RSSI: %d dBm, ps=%s\n",
                   WiFi.localIP().toString().c_str(),
                   WiFi.gatewayIP().toString().c_str(),
                   WiFi.RSSI(),
                   wifiPsModeToString());
+    logEvent("Wi-Fi connected: %s (%d dBm)", WiFi.BSSIDstr().c_str(), WiFi.RSSI());
     return true;
   }
 
@@ -613,6 +660,7 @@ void runPingCycle() {
                   static_cast<unsigned long>(gGwSkipCount),
                   WiFi.RSSI(),
                   WiFi.BSSIDstr().c_str());
+    logEvent("Gateway unreachable (skip #%lu)", static_cast<unsigned long>(gGwSkipCount));
     return;
   }
   gLastGwRttMs = gwRtt;
@@ -628,6 +676,9 @@ void runPingCycle() {
   char msg[380];
 
   for (auto& phase : gPhases) {
+    if (gWebStarted) {
+      gWebServer.handleClient();
+    }
     uint32_t rtt = 0;
     bool ok = pingHost(phase.ip, PING_TIMEOUT_MS, rtt);
     phase.lastRttMs = rtt;
@@ -641,6 +692,7 @@ void runPingCycle() {
       if (phase.down && phase.okCount >= RECOVER_THRESHOLD) {
         formatDuration(now - phase.downSinceMs, dur, sizeof(dur));
         buildChipTelemetryShort(tel, sizeof(tel));
+        logEvent("%s recovered (down %s)", phase.name, dur);
         if (phase.notifyPending && phase.pendingIsAlert) {
           snprintf(msg, sizeof(msg),
                    "⚠️→✅ %s (%s) briefly dropped and recovered (%s)%s",
@@ -668,12 +720,16 @@ void runPingCycle() {
         phase.down = true;
         phase.known = true;
         phase.downSinceMs = now;
+        phase.downEventsTotal++;
         if (isAlertInCooldown(phase, now)) {
           phase.alertSuppressed = true;
           uint32_t remainSec = (ALERT_COOLDOWN_MS - (now - phase.lastAlertSentMs)) / 1000;
           Serial.printf("[ANTI-SPAM] %s alert suppressed (%lu s left)\n",
                         phase.name, static_cast<unsigned long>(remainSec));
+          logEvent("%s DOWN (suppressed, %lus left)",
+                   phase.name, static_cast<unsigned long>(remainSec));
         } else {
+          logEvent("%s DOWN", phase.name);
           buildChipTelemetryShort(tel, sizeof(tel));
           snprintf(msg, sizeof(msg),
                    "⚠️ %s (%s) NOT RESPONDING!%s",
@@ -684,6 +740,7 @@ void runPingCycle() {
                  !phase.notifyPending && !isAlertInCooldown(phase, now)) {
         formatDuration(now - phase.downSinceMs, dur, sizeof(dur));
         buildChipTelemetryShort(tel, sizeof(tel));
+        logEvent("%s still DOWN (%s), sending deferred alert", phase.name, dur);
         snprintf(msg, sizeof(msg),
                  "⚠️ %s (%s) NOT RESPONDING (down for %s, repeated drop)!%s",
                  phase.name, phase.ip, dur, tel);
@@ -693,6 +750,143 @@ void runPingCycle() {
   }
 
   flushPendingNotifications();
+}
+
+void handleWebRoot() {
+  gWebServer.send_P(200, "text/html; charset=utf-8", WEB_UI_HTML);
+}
+
+void handleWebStatus() {
+  sampleRssi();
+  uint32_t now = millis();
+  char up[24];
+  formatDuration(now, up, sizeof(up));
+
+  String json;
+  json.reserve(2048);
+  json += "{\"phases\":[";
+  for (size_t i = 0; i < sizeof(gPhases) / sizeof(gPhases[0]); ++i) {
+    const Phase& p = gPhases[i];
+    if (i > 0) json += ",";
+    const char* st = !p.known ? "UNKNOWN" : (p.down ? "DOWN" : "UP");
+    uint32_t downSec = p.down ? ((now - p.downSinceMs) / 1000) : 0;
+    json += "{\"name\":\""; json += jsonEscape(p.name);
+    json += "\",\"ip\":\""; json += jsonEscape(p.ip);
+    json += "\",\"state\":\""; json += st;
+    json += "\",\"rttMs\":"; json += p.lastRttMs;
+    json += ",\"failCount\":"; json += p.failCount;
+    json += ",\"okCount\":"; json += p.okCount;
+    json += ",\"downSinceSec\":"; json += downSec;
+    json += ",\"downEventsTotal\":"; json += p.downEventsTotal;
+    json += ",\"alertSuppressed\":"; json += (p.alertSuppressed ? "true" : "false");
+    json += ",\"notifyPending\":"; json += (p.notifyPending ? "true" : "false");
+    json += "}";
+  }
+
+  json += "],\"gateway\":{\"ip\":\"";
+  json += jsonEscape(WiFi.gatewayIP().toString().c_str());
+  json += "\",\"rttMs\":"; json += gLastGwRttMs;
+  json += ",\"skipCount\":"; json += gGwSkipCount;
+
+  json += "},\"wifi\":{\"connected\":";
+  json += (WiFi.status() == WL_CONNECTED ? "true" : "false");
+  json += ",\"ssid\":\""; json += jsonEscape(WiFi.SSID().c_str());
+  json += "\",\"ip\":\""; json += jsonEscape(WiFi.localIP().toString().c_str());
+  json += "\",\"bssid\":\""; json += jsonEscape(WiFi.BSSIDstr().c_str());
+  json += "\",\"rssi\":"; json += WiFi.RSSI();
+  json += ",\"hasRssiSample\":"; json += (gHasRssiSample ? "true" : "false");
+  json += ",\"rssiMin\":"; json += static_cast<int>(gRssiMin);
+  json += ",\"rssiMax\":"; json += static_cast<int>(gRssiMax);
+  json += ",\"channel\":"; json += WiFi.channel();
+  json += ",\"txPowerDbm\":"; json += String(getTxPowerDbm(), 1);
+  json += ",\"sleepMode\":\""; json += wifiPsModeToString();
+  json += "\",\"disconnectCount\":"; json += gWifiDisconnectCount;
+  json += ",\"hasDisconnect\":"; json += (gHasRecordedDisconnect ? "true" : "false");
+  json += ",\"lastDisconnectReason\":"; json += static_cast<unsigned>(gRecordedDisconnectReason);
+  json += ",\"lastDisconnectLabel\":\""; json += wifiReasonToString(gRecordedDisconnectReason);
+
+  json += "\"},\"chip\":{\"model\":\""; json += jsonEscape(ESP.getChipModel());
+  json += "\",\"revision\":"; json += static_cast<int>(ESP.getChipRevision());
+  json += ",\"cpuMhz\":"; json += ESP.getCpuFreqMHz();
+  json += ",\"tempC\":"; json += String(temperatureRead(), 1);
+  json += ",\"flashMb\":"; json += (ESP.getFlashChipSize() / (1024 * 1024));
+  json += ",\"freeHeapKb\":"; json += (ESP.getFreeHeap() / 1024);
+  json += ",\"minFreeHeapKb\":"; json += (ESP.getMinFreeHeap() / 1024);
+  json += ",\"maxAllocHeapKb\":"; json += (ESP.getMaxAllocHeap() / 1024);
+  json += ",\"resetReason\":\""; json += resetReasonToString(esp_reset_reason());
+  json += "\",\"uptimeSec\":"; json += (now / 1000);
+  json += ",\"uptime\":\""; json += up;
+
+  json += "\"},\"telegram\":{\"errors\":"; json += gTgFailCount;
+  json += ",\"hasLastOk\":"; json += (gHasTgOk ? "true" : "false");
+  json += ",\"lastOkAgoSec\":"; json += (gHasTgOk ? ((now - gLastTgOkMs) / 1000) : 0);
+
+  json += "},\"config\":{\"pingIntervalMs\":"; json += PING_INTERVAL_MS;
+  json += ",\"pingTimeoutMs\":"; json += PING_TIMEOUT_MS;
+  json += ",\"failThreshold\":"; json += FAIL_THRESHOLD;
+  json += ",\"recoverThreshold\":"; json += RECOVER_THRESHOLD;
+  json += ",\"alertCooldownMs\":"; json += ALERT_COOLDOWN_MS;
+
+  json += "},\"events\":[";
+  for (size_t i = 0; i < gEventCount; ++i) {
+    if (i > 0) json += ",";
+    // Newest first
+    size_t idx = (gEventHead + EVENT_LOG_SIZE - 1 - i) % EVENT_LOG_SIZE;
+    char tbuf[24];
+    formatDuration(gEvents[idx].uptimeMs, tbuf, sizeof(tbuf));
+    json += "{\"time\":\""; json += tbuf;
+    json += "\",\"msg\":\""; json += jsonEscape(gEvents[idx].msg);
+    json += "\"}";
+  }
+  json += "]}";
+
+  gWebServer.sendHeader("Cache-Control", "no-store");
+  gWebServer.send(200, "application/json", json);
+}
+
+void handleWebTestTelegram() {
+  uint32_t now = millis();
+  if (gHasTgTest && (now - gLastTgTestMs < TG_TEST_COOLDOWN_MS)) {
+    uint32_t waitSec = (TG_TEST_COOLDOWN_MS - (now - gLastTgTestMs) + 999) / 1000;
+    String body = String("{\"ok\":false,\"message\":\"Wait ") + waitSec + " s before next test\"}";
+    gWebServer.send(429, "application/json", body);
+    return;
+  }
+  gHasTgTest = true;
+  gLastTgTestMs = now;
+
+  char tel[220];
+  char msg[300];
+  buildChipTelemetryShort(tel, sizeof(tel));
+  snprintf(msg, sizeof(msg), "🧪 PingNotify test from Web UI%s", tel);
+  bool ok = sendTelegramMessage(msg);
+  logEvent(ok ? "Web UI test Telegram sent" : "Web UI test Telegram failed");
+  gWebServer.send(ok ? 200 : 500, "application/json",
+                  ok ? "{\"ok\":true,\"message\":\"Test message sent to Telegram\"}"
+                     : "{\"ok\":false,\"message\":\"Failed to send Telegram message\"}");
+}
+
+void handleWebReboot() {
+  logEvent("Reboot requested from Web UI");
+  gWebServer.send(200, "application/json", "{\"ok\":true}");
+  gRebootRequested = true;
+  gRebootAtMs = millis() + 300;
+}
+
+void startWebServer() {
+  if (gWebStarted) {
+    return;
+  }
+  gWebServer.on("/favicon.ico", HTTP_GET, []() { gWebServer.send(204); });
+  gWebServer.on("/", HTTP_GET, handleWebRoot);
+  gWebServer.on("/api/status", HTTP_GET, handleWebStatus);
+  gWebServer.on("/api/test-telegram", HTTP_POST, handleWebTestTelegram);
+  gWebServer.on("/api/reboot", HTTP_POST, handleWebReboot);
+  gWebServer.onNotFound([]() { gWebServer.send(404, "text/plain", "Not Found"); });
+  gWebServer.begin();
+  gWebStarted = true;
+  Serial.printf("[WEB] Server started: http://%s/\n", WiFi.localIP().toString().c_str());
+  logEvent("Web UI ready at http://%s/", WiFi.localIP().toString().c_str());
 }
 
 void updateStatusLed() {
@@ -738,7 +932,10 @@ void setup() {
                 static_cast<unsigned long>(PING_INTERVAL_MS),
                 static_cast<unsigned long>(PING_TIMEOUT_MS));
 
+  logEvent("PingNotify booting (reset=%s)", resetReasonToString(esp_reset_reason()));
+
   if (connectWifiBlocking()) {
+    startWebServer();
     runStartupReport();
     gLastCycleMs = millis();
   } else {
@@ -750,6 +947,15 @@ void setup() {
 
 void loop() {
   updateStatusLed();
+
+  if (gRebootRequested && static_cast<int32_t>(millis() - gRebootAtMs) >= 0) {
+    delay(50);
+    ESP.restart();
+  }
+
+  if (gWebStarted) {
+    gWebServer.handleClient();
+  }
 
   if (WiFi.status() != WL_CONNECTED) {
     closeIcmpSocket();
@@ -777,8 +983,10 @@ void loop() {
     char dur[24];
     formatDuration(outageMs, dur, sizeof(dur));
     gWifiWasDown = false;
+    startWebServer();
     Serial.printf("[WIFI] Reconnected after %s, IP: %s, ps=%s\n",
                   dur, WiFi.localIP().toString().c_str(), wifiPsModeToString());
+    logEvent("Wi-Fi reconnected after %s (%d dBm)", dur, WiFi.RSSI());
     if (!gStartupReported) {
       runStartupReport();
     } else if (outageMs >= WIFI_NOTIFY_MIN_OUTAGE_MS) {
